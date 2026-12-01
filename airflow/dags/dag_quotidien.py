@@ -6,6 +6,10 @@ from datetime import datetime
 
 import pandas as pd
 from airflow.sdk import dag, task   # Airflow 3 : namespace airflow.sdk
+try:
+    from airflow.sdk.exceptions import AirflowFailException
+except ImportError:
+    from airflow.exceptions import AirflowFailException
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +207,47 @@ def nettoyage():
         df_nettoye.reset_index(drop=True).to_parquet(sortie, index=False)
         return sortie
 
+
+     # ------------------------------------------------------------------
+    # Contrôle qualité : on bloque tout si le fichier nettoyé est mauvais
+    # ------------------------------------------------------------------
+    @task
+    def controle_qualite(chemin: str) -> str:
+        df = pd.read_parquet(chemin)
+        avant = pd.read_parquet(f"{os.path.dirname(chemin)}/cdr.parquet")  # avant nettoyage
+        abonnes = pd.read_csv(f"{DONNEE}/abonnes.csv")
+
+        colonnes_attendues = ["id_cdr", "id_abonne", "horodatage", "type_service",
+                              "direction", "duree_sec", "volume_mo", "id_cellule",
+                              "id_correspondant", "statut", "cout_gnf", "heure"]
+        manquantes = [c for c in colonnes_attendues if c not in df.columns]
+        if manquantes:   # sans les colonnes, inutile de continuer
+            raise AirflowFailException(f"Contrôle qualité : colonnes manquantes {manquantes}")
+
+        anomalies = {
+            # le fichier lui-même
+            "fichier vide": int(len(df) == 0),
+            "plus de lignes qu'avant le nettoyage": int(len(df) > len(avant)),
+            # les 6 règles de nettoyage ne doivent plus rien trouver
+            "doublons": df.duplicated().sum(),
+            "horodatages 1970": df["horodatage"].astype(str).str.startswith("1970-01-01").sum(),
+            "orphelins": (df["id_abonne"].notna() & ~df["id_abonne"].isin(abonnes["id_abonne"])).sum(),
+            "id_cellule vides": df["id_cellule"].isna().sum(),
+            "appels voix > 24 h": ((df["type_service"].str.lower() == "voix") & (df["duree_sec"] > 86400)).sum(),
+            "volumes négatifs": (df["volume_mo"] < 0).sum(),
+            # valeurs plausibles
+            "coûts négatifs": (df["cout_gnf"] < 0).sum(),
+            "durées négatives": (df["duree_sec"] < 0).sum(),
+            "statut inconnu": (~df["statut"].isin(["ok", "echec"])).sum(),
+            "type_service inconnu": (~df["type_service"].isin(["voix", "sms", "data"])).sum(),
+        }
+        erreurs = {nom: int(n) for nom, n in anomalies.items() if n > 0}
+        if erreurs:
+            raise AirflowFailException(f"Contrôle qualité échoué : {erreurs}")
+
+        logger.info("Contrôle qualité OK : %d lignes (avant nettoyage : %d)", len(df), len(avant))
+        return chemin   # la suite (écriture DWH) reçoit le même chemin
+
     # ------------------------------------------------------------------
     # 8. Écriture dans le DWH : sortie/dwh/cdr/date=AAAA-MM-JJ/
     # ------------------------------------------------------------------
@@ -220,7 +265,7 @@ def nettoyage():
         return ds
 
     # ------------------------------------------------------------------
-    # 9. Mise à jour du CRM (une ligne par abonné) - ton build_crm.py
+    # 9. Mise à jour du CRM (une ligne par abonné) 
     # ------------------------------------------------------------------
     @task
     def maj_crm(jour: str) -> None:
@@ -251,7 +296,7 @@ def nettoyage():
         logger.info("CRM : %s, id_abonne unique : %s", crm.shape, crm["id_abonne"].is_unique)
 
     # ------------------------------------------------------------------
-    # 10. Mise à jour du DTM (zone / date / heure) - ton build_dtm.py
+    # 10. Mise à jour du DTM (zone / date / heure) 
     # ------------------------------------------------------------------
     @task
     def maj_dtm(jour: str) -> None:
@@ -288,9 +333,37 @@ def nettoyage():
                     dtm.duplicated(["zone", "date", "heure"]).sum() == 0)
         logger.info("Zones manquantes : %d", cdr["zone"].isna().sum())
 
+    
+    # ------------------------------------------------------------------
+    # Contrôle des sorties : CRM et DTM
+    # ------------------------------------------------------------------
+    @task
+    def controle_sorties(crm_jour: str, dtm_jour: str) -> None:
+        crm = pd.read_parquet(f"{OUTPUT}/crm/crm_abonnes.parquet")
+        dtm = pd.read_parquet(f"{OUTPUT}/dtm/dtm_zone_heure.parquet")
+        dwh = pd.read_parquet(DWH, columns=["id_cdr", "type_service"])
+
+        colonnes_nb = [c for c in dtm.columns if c.startswith("nb_")]
+        anomalies = {
+            # CRM
+            "CRM : id_abonne en double": crm["id_abonne"].duplicated().sum(),
+            "CRM : id_abonne vide": crm["id_abonne"].isna().sum(),
+            "CRM : taux_echec hors [0, 1]": (~crm["taux_echec"].between(0, 1)).sum(),
+            "CRM : nb_appels ≠ appels voix du DWH": int(crm["nb_appels"].sum() != (dwh["type_service"] == "voix").sum()),
+            # DTM
+            "DTM : zones manquantes": dtm["zone"].isna().sum(),
+            "DTM : lignes (zone, date, heure) en double": dtm.duplicated(["zone", "date", "heure"]).sum(),
+            "DTM : taux_echec hors [0, 1]": (~dtm["taux_echec"].between(0, 1)).sum(),
+            "DTM : total des nb_* ≠ lignes du DWH": int(dtm[colonnes_nb].sum().sum() != len(dwh)),
+        }
+        erreurs = {nom: int(n) for nom, n in anomalies.items() if n > 0}
+        if erreurs:
+            raise AirflowFailException(f"Contrôle des sorties échoué : {erreurs}")
+
+        logger.info("Contrôle des sorties OK : CRM %s, DTM %s", crm.shape, dtm.shape)    
+
     # --- Ordre des tâches ---------------------------------------------------
-    jour = ecrire_dwh(
-        volumes_negatifs(
+    nettoye = volumes_negatifs(
             appels_longs(
                 cellules_vides(
                     orphelins(
@@ -303,9 +376,12 @@ def nettoyage():
                 )
             )
         )
-    )
-    maj_crm(jour)   # le CRM et le DTM démarrent tous les deux
-    maj_dtm(jour)   # une fois le DWH écrit
+
+    verifie = controle_qualite(nettoye)   # bloque tout si le fichier est mauvais
+    jour = ecrire_dwh(verifie)
+    crm_ok = maj_crm(jour)                # le CRM et le DTM démarrent tous les deux
+    dtm_ok = maj_dtm(jour)                # une fois le DWH écrit
+    controle_sorties(crm_ok, dtm_ok)      # puis on vérifie leurs résultats
 
 
 nettoyage()
