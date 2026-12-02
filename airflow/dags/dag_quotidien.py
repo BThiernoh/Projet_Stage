@@ -2,7 +2,7 @@ import glob
 import logging
 import os
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 from airflow.sdk import dag, task   # Airflow 3 : namespace airflow.sdk
@@ -26,7 +26,14 @@ EMAIL = "thiernoh.univ@gmail.com"   # À MODIFIER : qui reçoit l'alerte
     end_date=datetime(2026, 9, 30),    # dernier jour 
     catchup=True,                      # crée un run pour chaque jour passé
     max_active_runs=1,                 # un jour à la fois
-    default_args={"email": [EMAIL], "email_on_failure": True},   # mail si une tâche échoue
+    default_args={
+        "email": [EMAIL],
+        "email_on_failure": True,           # mail ssi les 3 essais échouent
+        "email_on_retry": False,            # pas de mail à chaque nouvel essai
+        "retries": 2,                       # 2 nouveaux essais après le 1er échec
+        "retry_delay": timedelta(minutes=2),# attente entre deux essais
+    },
+   # mail si une tâche échoue
     tags=["cdr", "nettoyage"],
 )
 def nettoyage():
@@ -34,7 +41,7 @@ def nettoyage():
     # ------------------------------------------------------------------
     # 1. Récupérer le dossier du jour : donnees/date=AAAA-MM-JJ/*.parquet
     # ------------------------------------------------------------------
-    @task
+    @task #(retry_delay=timedelta(minutes=10))) pour recuperer si ta source est parfois lente.
     def recuperer(ds=None) -> str:
         fichiers = sorted(glob.glob(f"{DONNEE}/date={ds}/*.parquet"))
         if not fichiers:
@@ -51,7 +58,7 @@ def nettoyage():
     # ------------------------------------------------------------------
     # 2. Doublons
     # ------------------------------------------------------------------
-    @task
+    @task#(retries=0) si je veux que cette tache ait un nbr de retries differents
     def doublons(chemin: str) -> str:
         df_cdr = pd.read_parquet(chemin)
         logger.info("Doublons : taille initiale %s", df_cdr.shape)
