@@ -18,7 +18,7 @@ DONNEE = "/opt/airflow/donnee"          # tes données brutes (dossier « donnee
 TMP = f"{DONNEE}/tmp_nettoyage"         # fichiers intermédiaires
 DWH = "/opt/airflow/sortie/dwh/cdr"     # couche DWH : dwh/cdr/date=AAAA-MM-JJ/
 OUTPUT = "/opt/airflow/output"          # couches output/crm/ et output/dtm/
-
+EMAIL = "thiernoh.univ@gmail.com"   # À MODIFIER : qui reçoit l'alerte
 
 @dag(
     schedule="@daily",
@@ -26,6 +26,7 @@ OUTPUT = "/opt/airflow/output"          # couches output/crm/ et output/dtm/
     end_date=datetime(2026, 9, 30),    # dernier jour 
     catchup=True,                      # crée un run pour chaque jour passé
     max_active_runs=1,                 # un jour à la fois
+    default_args={"email": [EMAIL], "email_on_failure": True},   # mail si une tâche échoue
     tags=["cdr", "nettoyage"],
 )
 def nettoyage():

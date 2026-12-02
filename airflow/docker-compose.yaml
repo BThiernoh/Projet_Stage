@@ -50,6 +50,9 @@ x-airflow-common:
   # Comment the image line, place your Dockerfile in the directory where you placed the docker-compose.yaml
   # and uncomment the "build" line below, Then run `docker-compose build` to build the images.
   image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:3.4.0}
+  dns:            #Ajout des DNS Google 
+    - 8.8.8.8     # Adresse IP du serveur DNS public principal de Google
+    - 8.8.4.4     # IP secondaire : il sert de roue de secours si (8.8.8.8) met trop de temps à répondre.
   # build: .
   env_file:
     - ${ENV_FILE_PATH:-.env}
