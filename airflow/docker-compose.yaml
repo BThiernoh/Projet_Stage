@@ -125,6 +125,16 @@ services:
       start_period: 30s
     restart: always
 
+  mariadb:
+    image: mariadb:11.4
+    restart: always
+    environment:
+      MARIADB_ROOT_PASSWORD: "example"
+    ports:
+      - "3307:3306"
+    volumes:
+      - mariadb-data:/var/lib/mysql
+
   airflow-apiserver:
     <<: *airflow-common
     command: api-server
@@ -339,5 +349,16 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - mariadb
+
 volumes:
   postgres-db-volume:
+  mariadb-data:
+  grafana-data:
